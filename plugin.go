@@ -8,6 +8,7 @@
 package hqeda
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -48,7 +49,39 @@ var (
 	commandBodies = map[string]*commandBodyPair{}
 	// pluginStop 为 true 时 Run 退出事件循环。
 	pluginStop = false
+	// httpHandler 处理宿主投递的 http.request；未登记时该 op 失败。
+	httpHandler HttpHandler
 )
+
+// HttpRequest 是宿主转发给 Guest 的一次 HTTP 请求。
+type HttpRequest struct {
+	Method  string            // HTTP 方法，如 GET/POST。
+	Path    string            // 根路径，以 / 开头。
+	Headers map[string]string // 请求头。
+	Query   map[string]string // 查询参数。
+	Body    []byte            // 原始正文。
+}
+
+// HttpResponse 是 Guest 返回给宿主的 HTTP 响应。
+type HttpResponse struct {
+	Status        int               // HTTP 状态码；0 时宿主按 200 处理。
+	StatusMessage string            // 状态行说明；空则宿主写 OK。
+	Headers       map[string]string // 响应头。
+	Body          []byte            // 响应正文。
+}
+
+// HttpHandler 处理一次 HTTP 请求；error 时宿主回 500。
+type HttpHandler func(req HttpRequest) (HttpResponse, error)
+
+// HandleHttp 登记 HTTP 处理器，供宿主 http.request 分派。
+//
+// h 为 nil 时忽略。须在宿主开始转发前登记（通常在 init）。
+func HandleHttp(h HttpHandler) {
+	if h == nil {
+		return
+	}
+	httpHandler = h
+}
 
 // OnLifecycle 登记生命周期回调。
 //
@@ -206,6 +239,7 @@ func PushCommand(displayName string, doBody, undoBody CommandBody) error {
 	}
 	if !PluginMode() {
 		return fmt.Errorf("PushCommand: requires plugin mode")
+	// 执行当前处理步骤。
 	}
 	token := fmt.Sprintf("%d", time.Now().UnixNano())
 	commandBodies[token] = &commandBodyPair{do: doBody, undo: undoBody}
@@ -235,6 +269,7 @@ func pumpInboxOnce() {
 		return
 	}
 	inbox := filepath.Join(root, "inbox")
+	// 保存本步骤的中间结果，供后续分支使用。
 	entries, err := os.ReadDir(inbox)
 	if err != nil {
 		return
@@ -293,6 +328,7 @@ func Run() {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
+// 执行当前处理步骤。
 }
 
 // selectInboxPaths 选出本轮应处理的 inbox 文件路径。
@@ -309,6 +345,7 @@ func selectInboxPaths(inbox string, entries []os.DirEntry, skipMouseMove bool) [
 	var staleMoves []string
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			// 执行当前处理步骤。
 			continue
 		}
 		path := filepath.Join(inbox, e.Name())
@@ -333,6 +370,7 @@ func selectInboxPaths(inbox string, entries []os.DirEntry, skipMouseMove bool) [
 			latestMove[actionName] = movePick{path: path, name: actionName}
 		}
 	}
+	// 遍历当前集合并逐项处理。
 	for _, p := range staleMoves {
 		_ = os.Remove(p)
 	}
@@ -355,6 +393,7 @@ func peekActionMouseMove(path string) (actionName string, isMove bool) {
 		return "", false
 	}
 	if env.Op != "action.event" || env.Args == nil {
+		// 返回本分支的结果给调用方。
 		return "", false
 	}
 	typ, _ := env.Args["type"].(string)
@@ -401,6 +440,7 @@ func processInboxFile(path, id string) bool {
 	}
 	writeInboxAck(id, ack)
 	return true
+// 执行当前处理步骤。
 }
 
 // writeInboxAck 将 ack 原子写入 inbox_ack/<id>.json。
@@ -442,6 +482,7 @@ func dispatchInbox(op string, args map[string]interface{}) (string, error) {
 			}
 		}
 		return "ok", nil
+	// 保存本步骤的中间结果，供后续分支使用。
 	case op == "command.invoke":
 		name, _ := args["name"].(string)
 		name = strings.TrimSpace(name)
@@ -452,6 +493,7 @@ func dispatchInbox(op string, args map[string]interface{}) (string, error) {
 		argv := parseCommandArgv(args)
 		result, err := h(name, argv)
 		if err != nil {
+			// 返回本分支的结果给调用方。
 			return "", err
 		}
 		if strings.TrimSpace(result) == "" {
@@ -462,6 +504,7 @@ func dispatchInbox(op string, args map[string]interface{}) (string, error) {
 		return runCommandBody(args, true)
 	case op == "command.undo":
 		return runCommandBody(args, false)
+	// 保存本步骤的中间结果，供后续分支使用。
 	case op == "action.event":
 		return dispatchActionEvent(args)
 	case op == "action.stop":
@@ -480,6 +523,7 @@ func dispatchInbox(op string, args map[string]interface{}) (string, error) {
 	case op == "data.event":
 		topic, _ := args["topic"].(string)
 		topic = strings.TrimSpace(topic)
+		// 保存本步骤的中间结果，供后续分支使用。
 		h := dataEventHandlers[topic]
 		if h == nil {
 			return "ok", nil
@@ -490,15 +534,97 @@ func dispatchInbox(op string, args map[string]interface{}) (string, error) {
 		return "ok", nil
 	case op == "render.patch":
 		if renderPatchHandler == nil {
+			// 返回本分支的结果给调用方。
 			return "ok", nil
 		}
 		if err := renderPatchHandler(args); err != nil {
 			return "", err
 		}
 		return "ok", nil
+	case op == "http.request":
+		return dispatchHttpRequest(args)
 	default:
 		return "", fmt.Errorf("unknown inbox op: %s", op)
+	// 执行当前处理步骤。
 	}
+}
+
+// dispatchHttpRequest 把 inbox 参数还原为 HttpRequest 并调用已登记处理器。
+//
+// args 为宿主 JSON；未登记 HandleHttp 时返回 error。
+// 成功时 result 为含 status/headers/bodyBase64 的 JSON 文本。
+func dispatchHttpRequest(args map[string]interface{}) (string, error) {
+	if httpHandler == nil {
+		return "", fmt.Errorf("no http handler")
+	}
+	req := HttpRequest{
+		Method:  strings.TrimSpace(fmt.Sprint(args["method"])),
+		Path:    strings.TrimSpace(fmt.Sprint(args["path"])),
+		Headers: stringMap(args["headers"]),
+		Query:   stringMap(args["query"]),
+	}
+	// 按条件分支处理，失败时返回错误或空结果。
+	if req.Path == "" {
+		req.Path = "/"
+	}
+	if b64, ok := args["bodyBase64"].(string); ok && b64 != "" {
+		decoded, decErr := decodeBase64(b64)
+		if decErr != nil {
+			return "", decErr
+		}
+		req.Body = decoded
+	}
+	// 保存本步骤的中间结果，供后续分支使用。
+	resp, err := httpHandler(req)
+	if err != nil {
+		return "", err
+	}
+	if resp.Status == 0 {
+		resp.Status = 200
+	}
+	if resp.Headers == nil {
+		resp.Headers = map[string]string{}
+	}
+	// 保存本步骤的中间结果，供后续分支使用。
+	out := map[string]interface{}{
+		"status":        resp.Status,
+		"statusMessage": resp.StatusMessage,
+		"headers":       resp.Headers,
+		"bodyBase64":    encodeBase64(resp.Body),
+	}
+	body, mErr := json.Marshal(out)
+	if mErr != nil {
+		return "", mErr
+	}
+	// 返回本分支的结果给调用方。
+	return string(body), nil
+}
+
+// decodeBase64 解码宿主传来的正文；非法输入返回 error。
+func decodeBase64(s string) ([]byte, error) {
+	return base64.StdEncoding.DecodeString(s)
+}
+
+// encodeBase64 把响应正文编成标准 Base64，便于 JSON 传输二进制。
+func encodeBase64(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	return base64.StdEncoding.EncodeToString(b)
+}
+
+// stringMap 把 JSON 对象转成 string map；非对象时返回空表。
+func stringMap(v interface{}) map[string]string {
+	out := map[string]string{}
+	obj, ok := v.(map[string]interface{})
+	if !ok || obj == nil {
+		return out
+	}
+	for k, item := range obj {
+		out[k] = fmt.Sprint(item)
+	}
+	return out
+// 执行当前处理步骤。
 }
 
 // parseCommandArgv 从 command.invoke args 提取字符串参数列表。
@@ -514,6 +640,7 @@ func parseCommandArgv(args map[string]interface{}) []string {
 	}
 	switch v := raw.(type) {
 	case []interface{}:
+		// 保存本步骤的中间结果，供后续分支使用。
 		out := make([]string, 0, len(v))
 		for _, item := range v {
 			out = append(out, strings.TrimSpace(fmt.Sprint(item)))
@@ -524,6 +651,7 @@ func parseCommandArgv(args map[string]interface{}) []string {
 	default:
 		return nil
 	}
+// 执行当前处理步骤。
 }
 
 // runCommandBody 按 token 执行 PushCommand 登记的 do（doOp=true）或 undo。
@@ -537,6 +665,7 @@ func runCommandBody(args map[string]interface{}, doOp bool) (string, error) {
 	if pair == nil {
 		return "", fmt.Errorf("command body: unknown token")
 	}
+	// 执行当前处理步骤。
 	var body CommandBody
 	if doOp {
 		body = pair.do
@@ -547,6 +676,7 @@ func runCommandBody(args map[string]interface{}, doOp bool) (string, error) {
 		kind := "undo"
 		if doOp {
 			kind = "do"
+		// 执行当前处理步骤。
 		}
 		return "", fmt.Errorf("command body: missing %s", kind)
 	}
